@@ -4,6 +4,7 @@
 import json
 import time
 from contextlib import ExitStack
+import os
 from pathlib import Path
 
 import torch
@@ -92,8 +93,14 @@ class HiFP4ModelLoader(DefaultModelLoader):
         if model_config.hf_config.model_type != "qwen3_5_moe" or model_config.dtype != torch.bfloat16:
             raise ValueError("ascend_hifp4_bf16 supports Qwen3.5 MoE in bfloat16")
         parallel = vllm_config.parallel_config
-        if not model_config.enforce_eager or parallel.world_size != 1 or parallel.data_parallel_size != 1:
-            raise ValueError("HiFP4 accuracy emulation requires single-device eager execution")
+        if parallel.world_size != 1 or parallel.data_parallel_size != 1:
+            raise ValueError("HiFP4 accuracy emulation requires a single device")
+        graph_decode = not model_config.enforce_eager
+        if graph_decode and (
+            vllm_config.compilation_config.cudagraph_mode.name != "FULL_DECODE_ONLY"
+            or vllm_config.speculative_config is not None
+        ):
+            raise ValueError("HiFP4 graph trial requires single-token FULL_DECODE_ONLY")
         model = super().load_model(vllm_config, model_config, prefix)
-        enable_qdq(model)
+        enable_qdq(model, graph_decode=graph_decode or os.getenv("HIF4_BATCHED_EAGER") == "1")
         return model

@@ -14,11 +14,42 @@ def _hifp4(x):
 
 
 def _mxfp8(x):
-    values, scales = Mxfp8.quantize_dynamic_sym(x.float())
+    values, scales = Mxfp8.quantize_dynamic_sym(x.float(), ste_clamp=False)
     return Mxfp8.dequantize_sym(values, scales).to(x.dtype)
 
 
-def _enable_gqa(attention, counts, index):
+def batched_decode(query, kv_cache, block_table, length_buffer, heads, kv_heads, scale):
+    """Single-token decode with fixed tensor extents and replay-time lengths."""
+    batch, _, dim = query.shape
+    key_cache, value_cache = kv_cache
+    block = key_cache.shape[1]
+    lengths = length_buffer[:batch].view(batch, 1)
+    positions = torch.arange(block_table.shape[1] * block, device=query.device)
+    valid = positions < lengths
+    # Inactive batch rows can reference unallocated pages. Only valid token
+    # indices may select a real page; the remaining values are zeroed.
+    pages = block_table[:batch].index_select(1, positions // block).long()
+    physical = torch.where(valid, pages * block + positions % block, 0)
+    repeat = heads // kv_heads
+
+    def gather(cache):
+        # The cache can be a transposed view of the hardware BNSD layout.
+        values = cache[physical // block, physical % block]
+        values = torch.where(valid[:, :, None, None], values, 0)
+        values = _mxfp8(values).transpose(1, 2).repeat_interleave(repeat, dim=1)
+        return values.reshape(batch * heads, -1, dim)
+
+    key = gather(key_cache)
+    value = gather(value_cache)
+    q = _mxfp8(query).reshape(batch * heads, 1, dim)
+    scores = torch.bmm(q.float(), key.float().transpose(1, 2)).reshape(batch, heads, -1) * scale
+    keep = positions < lengths.clamp_min(1)
+    prob = torch.softmax(scores.masked_fill(~keep[:, None, :], -torch.inf), dim=-1).to(query.dtype)
+    output = torch.bmm(_mxfp8(prob).reshape(batch * heads, 1, -1), value)
+    return output.reshape(batch, heads, dim)
+
+
+def _enable_gqa(attention, counts, index, graph_decode):
     impl = attention.impl
 
     def cache_write(module, args):
@@ -28,6 +59,16 @@ def _enable_gqa(attention, counts, index):
         return query, _hifp4(key), _hifp4(value), *rest
 
     def forward(query, key, value, kv_cache, attn_metadata, output):
+        if graph_decode and attn_metadata.attn_state.name == "DecodeOnly":
+            caches = kv_cache
+            if impl.use_bnsd_kv_cache:
+                caches = tuple(cache.transpose(1, 2) for cache in kv_cache)
+            result = batched_decode(
+                query, caches, attn_metadata.block_tables, attn_metadata.seq_lens_gpu,
+                impl.num_heads, impl.num_kv_heads, impl.scale,
+            )
+            output.copy_(result.reshape_as(output))
+            return output
         start = 0
         for row, (end, length) in enumerate(zip(attn_metadata.actual_seq_lengths_q, attn_metadata.seq_lens_list)):
             size = end - start
@@ -78,7 +119,7 @@ def _enable_experts(experts, counts, index):
     method.apply_gmm1, method.apply_gmm2 = gate_up, down
 
 
-def enable_qdq(model):
+def enable_qdq(model, graph_decode=False):
     counts = Counter()
 
     def projection(name):
@@ -96,7 +137,7 @@ def enable_qdq(model):
         if hasattr(layer, "self_attn"):
             attn = layer.self_attn
             names = ("qkv_proj", "o_proj")
-            _enable_gqa(attn.attn, counts, index)
+            _enable_gqa(attn.attn, counts, index, graph_decode)
         else:
             attn = layer.linear_attn
             names = ("in_proj_qkvz", "in_proj_ba", "out_proj")
